@@ -3,12 +3,15 @@
 **Every Blanket Counts. Every Delivery Matters.**
 
 [![Event](https://img.shields.io/badge/AWS%20Winter%20Hacks-2026-FF9900?style=flat-square&logo=amazonaws&logoColor=white)](#)
+[![Live App](https://img.shields.io/badge/Live%20App-AWS%20Amplify-16A34A?style=flat-square&logo=awsamplify&logoColor=white)](https://blanket-run-imoj3q.amplify.app/)
 [![Frontend](https://img.shields.io/badge/Frontend-React%2018%20%7C%20Vite%20%7C%20Tailwind%20CSS-38BDF8?style=flat-square&logo=react&logoColor=white)](#e-technology-stack)
 [![Backend](https://img.shields.io/badge/Backend-Node.js%20%7C%20AWS%20Lambda%20%7C%20API%20Gateway-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](#e-technology-stack)
 [![Database](https://img.shields.io/badge/Database-Amazon%20DynamoDB%20(Single--Table)-4053D6?style=flat-square&logo=amazondynamodb&logoColor=white)](#i-database-and-data-safety)
-[![Deployment Status](https://img.shields.io/badge/Public%20Deployment-Pending%20(DynamoDB%20Active)-F59E0B?style=flat-square)](#f-aws-architecture)
 
-A full-stack winter-relief coordination platform developed for **AWS Winter Hacks 2026** as a solo project, connecting donors, collection points, shelters, volunteers, and administrators with **atomic inventory locking and concurrent claim protection**.
+A full-stack winter-relief coordination platform developed for **AWS Winter Hacks 2026** as a solo project, connecting donors, collection points, shelters, volunteers, and administrators with **atomic inventory updates and concurrent claim protection**.
+
+- **Live Web Application**: https://blanket-run-imoj3q.amplify.app/ *(runs in Production Mode backed by AWS Lambda, API Gateway, and DynamoDB in `ap-south-1`)*
+- **GitHub Repository**: https://github.com/Nandini51203/Blanket-Run
 
 ---
 
@@ -36,10 +39,10 @@ A full-stack winter-relief coordination platform developed for **AWS Winter Hack
 During winter-relief drives, volunteer groups and community hubs receive essential donations—blankets, jackets, sweaters, socks, and winter clothing—while shelters experience rapidly changing demand. Without centralized coordination, relief operations face three recurring failures:
 
 1. **Inaccurate inventory**: Collection hubs track stock informally, making it hard to separate unbundled donations, packed bundles, damaged items, and reserved stock.
-2. **Duplicate volunteer claims**: When two volunteers attempt to claim the same donation bundle at the same time, both think they succeeded—causing wasted trips and delays for shelters in urgent need.
+2. **Duplicate volunteer claims**: When two volunteers attempt to claim the same donation bundle concurrently, both requests can receive an apparent success unless conflicting claims are prevented atomically—causing wasted trips and delays for shelters in urgent need.
 3. **Broken handovers and requirement drift**: If a shelter updates or cancels a requirement mid-drive, or if a volunteer marks an item picked up before hub handover occurs, stock counts and delivery records quickly go out of sync.
 
-**Blanket Run** solves this by coordinating all participants in a single ledger-backed workflow:
+**Blanket Run** solves this by coordinating all participants in a centralized workflow backed by shared inventory and delivery records:
 
 - **Donors** contribute winter essentials recorded at collection points (including donor/group attribution and item condition).
 - **Collection Point Managers** log incoming donations, pack ready-to-deliver bundles, track stock and damage, and confirm physical handovers to volunteers.
@@ -50,6 +53,8 @@ During winter-relief drives, volunteer groups and community hubs receive essenti
 ---
 
 ## B. Key Features
+
+> *Note: Donors do not have a separate authenticated platform account. Collection Point Managers or Administrators record incoming donations with donor/group attribution.*
 
 ### Administrator
 - **Platform Overview & Health**: View organization, user, inventory, claim, delivery, and discrepancy metrics alongside live database health (`GET /api/v1/health/db` checking table and `GSI1`/`GSI2`/`GSI3` status) and platform maintenance toggles (`PATCH /api/v1/admin/platform-status`).
@@ -70,7 +75,7 @@ During winter-relief drives, volunteer groups and community hubs receive essenti
 ### Shelter Manager
 - **Requirement Creation & Lifecycle**: Post prioritized requirements (`Critical`, `High`, `Medium`, `Low`) with category, unit, requested quantity, and deadline (`POST /api/v1/requirements`); adjust unfulfilled quantities safely or cancel requirements with a reason.
 - **Incoming Delivery Visibility**: Track pending handovers, picked-up bundles, and incoming deliveries bound for their shelter.
-- **Receipt Verification**: Verify physical receipt (`POST /api/v1/deliveries/{id}/confirm`) to close the delivery and increment `quantityFulfilled`.
+- **Receipt Verification**: Verify physical receipt of an already-delivered bundle (`POST /api/v1/deliveries/{id}/confirm` with `action: 'verify_receipt'`) to record shelter verification (`shelterVerified: true`) and verification metadata.
 - **Schedule, Capacity & Profile Management**: Configure operating days and hours, update shelter contact phone, capacity, and current occupancy, rotate password, and submit organization detail-change requests.
 
 ### Volunteer
@@ -78,10 +83,11 @@ During winter-relief drives, volunteer groups and community hubs receive essenti
 - **Availability & Transport Profile**: Configure available days (Monday–Sunday, weekdays/weekends/custom, uniform or per-day start/end times), vehicle/transport type, availability notes, and personal details.
 - **Opportunity Discovery**: Browse matched bundles (`GET /api/v1/opportunities`) filtered by category, priority, collection point, or shelter, showing only active/approved hubs and shelters with compatible units.
 - **Handover-Gated Pickup & Delivery Flow**:
-  1. Claim a bundle (`Reserved` / `Claimed`).
-  2. Wait for collection-point handover confirmation (cannot bypass via UI or API).
+  1. Claim a bundle (Bundle status becomes `Reserved`; Claim and Delivery statuses become `Claimed`).
+  2. Wait for the collection-point manager to confirm physical handover (cannot bypass via UI or API).
   3. Confirm pickup (`Picked up`).
-  4. Confirm drop-off (`Pending shelter verification`), after which the shelter confirms receipt (`Delivered`).
+  4. Confirm drop-off (`Delivered`, which updates the requirement's fulfilled quantity).
+  5. Await shelter receipt verification, which records `shelterVerified: true` (shown in the UI as *"Delivered — Awaiting Shelter Receipt"* / *"Awaiting Shelter Receipt"* until verified).
 - **Delivery History & Notifications**: Track active claims, completed runs, contribution logs, and notifications.
 
 ---
@@ -89,19 +95,22 @@ During winter-relief drives, volunteer groups and community hubs receive essenti
 ## C. What Makes Blanket Run Different?
 
 ### 1. Zero Duplicate Claims Under Concurrency
-When two volunteers try to claim the same bundle at the exact same millisecond, Blanket Run executes an atomic Amazon DynamoDB `TransactWriteItems` transaction (`backend/src/services/claimService.js`) with conditional checks across every affected record:
-- The **bundle** must still be `Available`, match the expected quantity, and have no `activeClaimId`.
-- The **shelter requirement** must be `Open` or `Partially fulfilled` with sufficient `quantityRemaining`.
-- The **claim** and **delivery** keys must not already exist.
-- Optional **`Idempotency-Key`** records (`IDEMP#<userId>#<key>`) ensure safe network retries return the existing claim (`200 OK` with `idempotentReplay: true`) rather than failing or duplicating work.
+When two volunteers try to claim the same bundle at the exact same millisecond, Blanket Run executes an atomic Amazon DynamoDB `TransactWriteItems` transaction (`backend/src/services/claimService.js`) across every affected record:
+- **Bundle (`Update`)**: Requires `attribute_exists(PK) AND #status = 'Available' AND quantity = :qty AND attribute_not_exists(activeClaimId)`, reserving it atomically.
+- **Requirement (`Update`)**: Requires `attribute_exists(PK) AND (#status = 'Open' OR #status = 'Partially fulfilled') AND quantityRemaining >= :qty AND #unit = :expectedReqUnit`.
+- **Claim & Delivery (`Put`)**: Requires `attribute_not_exists(PK)` for both the `CLAIM#` and `DELIVERY#` records.
+- **Volunteer User (`ConditionCheck`)**: Verifies at commit time that the volunteer remains in role `volunteer` and `Active` status.
+- **Collection Point & Shelter (`ConditionCheck`)**: Verifies at commit time that both the source Collection Point and target Shelter remain in `Approved` status.
+- **Movement, Audit & Notifications (`Put`)**: Records the `InventoryMovement`, `AuditLog` (`CLAIM_CREATED`), and claim notifications (volunteer, plus assigned hub/shelter managers).
+- **Optional `Idempotency-Key` (`Put`)**: Inserts `IDEMP#<userId>#<key>` (`attribute_not_exists(PK)`, 24h `ttl`) so safe network retries return the existing claim (`200 OK` with `idempotentReplay: true`).
 
-DynamoDB serializes the transaction: the first volunteer commits all updates atomically (`201 Created`), and the second immediately receives `409 Conflict` without corrupting inventory or requirement totals.
+DynamoDB executes `TransactWriteItems` as an atomic, all-or-nothing transaction with conditional checks across every involved item: the winning claim commits all updates atomically (`201 Created`), while a competing claim fails its condition check and receives `409 Conflict` without corrupting inventory or requirement totals.
 
 ### 2. Full End-to-End Inventory & Delivery State Machine
 Items are tracked across every handoff rather than relying on manual spreadsheets:
-- **Donations**: `Available` -> `BUNDLED` / `Depleted` / `Damaged` (source donation quantities are deducted atomically on bundle creation and restored if an unclaimed bundle is unpacked).
-- **Deliveries & Claims**: `Claimed` (awaiting hub handover) -> Handover Confirmed -> `Picked up` -> Volunteer Delivered -> `Delivered` (shelter-verified).
-- **Handover Enforcement**: Both service validation and the DynamoDB `ConditionExpression` reject volunteer pickup confirmation unless `handoverConfirmed === true`, and reject retroactive hub handovers after pickup.
+- **Donations**: `Available` -> `Bundled` / `Depleted` / `Damaged` (source donation quantities are deducted atomically on bundle creation and restored if an unclaimed bundle is unpacked).
+- **Deliveries & Claims**: `Claimed` -> Handover Confirmed (`handoverConfirmed: true`) -> `Picked up` -> `Delivered` -> shelter receipt verification (`shelterVerified: true`).
+- **Flag & Metadata Transitions**: Handover confirmation (`handoverConfirmed`) and shelter receipt verification (`shelterVerified`) are recorded as boolean flags with timestamps and actor metadata on the Delivery record rather than separate `Delivery.status` enum states. Both service validation and the DynamoDB `ConditionExpression` reject volunteer pickup confirmation unless `handoverConfirmed === true`, and reject retroactive hub handovers after pickup.
 
 ### 3. Compatible Requirement Matching & Unit Safety
 - Marketplace matching pairs available bundles from **approved** collection points with open/partially fulfilled requirements from **approved** shelters by **category**, **compatible unit**, and **remaining capacity**.
@@ -110,8 +119,9 @@ Items are tracked across every handoff rather than relying on manual spreadsheet
 
 ### 4. Strict Role, Approval & Deactivation Enforcement
 - Self-registered **Volunteers**, **Collection Point Managers**, and **Shelter Managers** all start as `Pending` until explicitly approved by an Administrator.
-- Authenticated routes re-fetch the caller's user record from the database to enforce `tokenVersion` and block `Suspended` accounts, while operational endpoints (dashboards, donations, inventory, bundles, requirements, claims, pickups, deliveries, and activity logs) additionally enforce `Active` user status and `Approved` organization status—preventing stale JWTs from reading or mutating operational data after suspension or deactivation, while still letting pending/deactivated accounts inspect their status, notifications, and profile.
-- Reassigning a collection point or shelter immediately revokes the prior manager's access to that organization.
+- **Collection Point & Shelter Managers**: Protected by `assertOperationalManagerAccess()`, requiring both an `Active` user account and an `Approved` organization for operational reads and writes; pending, rejected, or deactivated managers are blocked from operational workflows while keeping profile, password, and notification access.
+- **Volunteers**: Pending or rejected volunteers can access permitted read-only endpoints (such as viewing their dashboard status and browsing opportunities), while restricted volunteer mutations—claiming bundles (`claimBundle`), confirming pickups (`confirmPickup`), and confirming deliveries (`confirmDelivery`)—require `Active` account status on the backend.
+- **Session Revalidation & Reassignment**: Authenticated routes re-fetch the caller's user record to enforce `tokenVersion` and block `Suspended` accounts, and reassigning a collection point or shelter immediately revokes the prior manager's access.
 
 ### 5. Auditable Activity and Inventory Movement Trail
 Core operational workflows—donations, bundle creation/unpacking, claims, cancellations, handovers, pickups, deliveries, requirement edits/cancellations, organization/user governance, profile/password updates, and discrepancy resolutions—record `AuditLog` entries (and `InventoryMovement` items for stock transitions) alongside the corresponding database updates.
@@ -120,14 +130,7 @@ Core operational workflows—donations, bundle creation/unpacking, claims, cance
 
 ## D. Application Screenshots
 
-> **Note**: No screenshot assets are currently stored in this repository. Before final hackathon submission, add screenshots to a directory such as `docs/screenshots/` and link them here:
->
-> - `Landing Page & Public Impact` (Demo vs Production mode indicator and live impact counters)
-> - `Volunteer Pickup Marketplace` (Priority-sorted, unit-compatible bundle opportunities)
-> - `Collection Point Inventory & Pending Handovers` (Unbundled vs bundled stock and handover action)
-> - `Volunteer My Claims` (`Awaiting Collection Point Handover` vs `Confirm Pickup` states)
-> - `Shelter Requirements & Receipt Verification` (Requirement progress bars and delivery confirmation)
-> - `Admin Overview, Reports & Organization Management` (Metrics, database health, CSV reports, and approvals)
+> **Note**: No screenshot assets are currently stored in this repository (`docs/` contains technical markdown documentation only). Screenshots of the live deployed workspace will be added before final submission.
 
 ---
 
@@ -137,36 +140,52 @@ Core operational workflows—donations, bundle creation/unpacking, claims, cance
 |---|---|
 | **Frontend** | React 18 (`^18.3.1`), Vite, Tailwind CSS (`^3.4.16`), PostCSS, Autoprefixer, React Router (`^6.28.0`), Axios (`^1.7.9`), Lucide React (`^0.468.0`) |
 | **Backend Runtime & API** | Node.js (20.11+ local / `nodejs24.x` `arm64` in Lambda), API Gateway HTTP API v2 event adapter (`backend/src/handlers/apiHandler.js`), Zod (`^3.23.8`) |
-| **AWS SDK** | AWS SDK for JavaScript v3 (`@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`, `@aws-sdk/client-ssm`) |
-| **Database** | Amazon DynamoDB (Single-Table Design with `GSI1`, `GSI2`, `GSI3`) + local ACID DynamoDB-compatible adapter (`LocalDynamoDocumentClient`) for `APP_MODE=demo` |
-| **Security & Auth** | Node `crypto.scryptSync` password hashing, `crypto` HS256 JWT, AWS SSM Parameter Store (`SecureString`) secret resolution |
-| **Infrastructure & Hosting** | AWS SAM (`infrastructure/template.yaml`), Amazon CloudWatch Logs, AWS Amplify Hosting (`amplify.yml` — planned public hosting target, not yet deployed) |
+| **AWS Services (Deployed)** | AWS Amplify Hosting (`amplify.yml`), Amazon API Gateway HTTP API, AWS Lambda (`nodejs24.x`, ARM64), Amazon DynamoDB (Single-Table + `GSI1`–`GSI3`), AWS Systems Manager Parameter Store (`SecureString`), AWS IAM, Amazon CloudWatch Logs, AWS SAM & CloudFormation (`blanket-run-prod`) |
+| **Database Adapters** | Amazon DynamoDB (`DB_ADAPTER=aws` in production) + local DynamoDB-compatible adapter (`LocalDynamoDocumentClient`) for isolated `APP_MODE=demo` |
+| **Security & Auth** | Application-managed authentication: Node `crypto.scryptSync` password hashing, `crypto` HS256 JWT, AWS SSM Parameter Store (`SecureString`) secret resolution |
 
 ---
 
 ## F. AWS Architecture
 
+Blanket Run is deployed on AWS in **`ap-south-1` (Mumbai)** using serverless compute, managed static hosting, and single-table DynamoDB persistence:
+
 ```mermaid
 flowchart LR
-    Browser["Browser (React + Vite SPA)"] -->|"HTTPS"| Amplify["AWS Amplify Hosting (Planned)"]
-    Browser -->|"HTTPS /api/v1/* (CORS)"| APIGW["Amazon API Gateway HTTP API (Planned Deploy)"]
-    APIGW -->|"Lambda Proxy Integration"| Lambda["AWS Lambda: blanket-run-api-prod (Planned Deploy)"]
-    Lambda -->|"ssm:GetParameter (Cold Start)"| SSM["AWS SSM Parameter Store (/blanket-run/prod/jwt-secret) (Active)"]
-    Lambda -->|"GetItem / Query / TransactWriteItems"| DDB["Amazon DynamoDB: BlanketRunTable + GSI1-3 (Active in ap-south-1)"]
+    Browser["Browser (React + Vite SPA)"] -->|"HTTPS"| Amplify["AWS Amplify Hosting\n(blanket-run-imoj3q.amplify.app)"]
+    Browser -->|"HTTPS /api/v1/* (CORS)"| APIGW["Amazon API Gateway HTTP API\n(8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com)"]
+    APIGW -->|"Lambda Proxy Integration"| Lambda["AWS Lambda\n(blanket-run-api-prod | nodejs24.x arm64)"]
+    Lambda -->|"ssm:GetParameter (Cold Start)"| SSM["AWS Systems Manager Parameter Store\n(/blanket-run/prod/jwt-secret SecureString)"]
+    Lambda -->|"GetItem / PutItem / UpdateItem / Query / TransactWriteItems"| DDB["Amazon DynamoDB\n(BlanketRunTable + GSI1-3)"]
 ```
 
-### Deployed vs Planned State (Honest Status)
-- **Active in AWS (`ap-south-1`)**:
-  - **Amazon DynamoDB**: Table `BlanketRunTable` with `GSI1`, `GSI2`, and `GSI3` already exists and is actively used when running the backend locally in **Production Mode** (`APP_MODE=production`, `DB_ADAPTER=aws`).
-  - **AWS SSM Parameter Store**: `SecureString` parameter `/blanket-run/prod/jwt-secret` exists in `ap-south-1` and is resolved at runtime via `@aws-sdk/client-ssm` without storing or logging the secret value in code or environment files.
-- **Not Yet Publicly Deployed**:
-  - **AWS Lambda** (`BlanketRunApiFunction`), **Amazon API Gateway HTTP API** (`BlanketRunHttpApi`), **Amazon CloudWatch Logs** (`ApiLogGroup`), and **AWS Amplify Hosting** have **not** yet been deployed to a public URL. Public hosting configuration is defined in [infrastructure/template.yaml](infrastructure/template.yaml) and [amplify.yml](amplify.yml).
+### Component Responsibilities
+- **Public Frontend Hosting (`AWS Amplify Hosting`)**: Builds (`amplify.yml`) and serves the React + Vite SPA over HTTPS at https://blanket-run-imoj3q.amplify.app/. Amplify hosts the static frontend only; authentication, password hashing, and JWT verification are implemented directly by the application backend.
+- **Serverless Backend Execution (`API Gateway HTTP API` + `AWS Lambda`)**: API Gateway routes `/api/v1/*` requests with strict CORS (`https://blanket-run-imoj3q.amplify.app`) and rate throttling to `blanket-run-api-prod` (`nodejs24.x`, ARM64), with logs retained for 7 days in Amazon CloudWatch Logs.
+- **Persistent DynamoDB Storage (`Amazon DynamoDB`)**: Reuses the existing `BlanketRunTable` single-table design with `GSI1`, `GSI2`, and `GSI3` in `ap-south-1` for all production data and conditional transactions.
+- **Secure JWT Secret Retrieval (`AWS SSM Parameter Store` + `AWS IAM`)**: The Lambda execution role has scoped `ssm:GetParameter` access to `/blanket-run/prod/jwt-secret` (`SecureString`), loading and caching the JWT signing key in memory on cold start without storing or logging the secret value.
+
+### Live Deployment & Health Verification
+- **Public Frontend**: https://blanket-run-imoj3q.amplify.app/
+- **API Gateway Base URL**: `https://8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com/prod/api/v1`
+- **CloudFormation Stack**: `blanket-run-prod` (`ap-south-1`)
+- **Live Health Check Verified (`GET /api/v1/health`)**: Confirmed `success: true`, `status: healthy`, `appMode: production`, `isDemoMode: false`, `database.healthy: true`, and `database.adapter: aws`.
+- **Verification Scope**: Local Production Mode workflows have been comprehensively tested, and public login checks have been completed for the account roles against the live deployment.
 
 See [docs/architecture.md](docs/architecture.md) for sequence diagrams and request lifecycle details.
 
 ---
 
 ## G. Getting Started
+
+### Project Structure
+```text
+├── frontend/         # React + Vite + Tailwind CSS client SPA (Amplify app root)
+├── backend/          # Node.js API handler, services, DynamoDB/local adapters, scripts & tests
+├── infrastructure/   # AWS SAM template (template.yaml), table schema & reference IAM policy
+├── scripts/          # Cross-service local development runner (dev.mjs)
+└── docs/             # Architecture, database design, API, testing & deployment guides
+```
 
 ### Prerequisites
 - **Node.js 20.11+** (developed/tested on Node.js 24; Lambda targets `nodejs24.x`) and **npm**
@@ -175,8 +194,8 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and reque
 
 ### 1. Clone the Repository
 ```bash
-git clone <repository-url>
-cd BlanketRun
+git clone https://github.com/Nandini51203/Blanket-Run.git
+cd Blanket-Run
 ```
 
 ### 2. Install Dependencies
@@ -210,7 +229,27 @@ npm run dev:frontend:demo
 > These sample accounts work **only** in isolated Demo Mode (`POST /api/v1/auth/demo-login` and `seed.js` are blocked in Production Mode) and **must never** be created or used in Production Mode.
 
 ### 4. Run Locally in Production Mode (Connects to Existing AWS DynamoDB)
-Ensure you have an active AWS session for `ap-south-1` with permissions to access `BlanketRunTable` and `/blanket-run/prod/jwt-secret`, and configure `backend/.env.local` and `frontend/.env.local` (see [H. Environment Configuration](#h-environment-configuration)). Then start both services:
+The live public site at https://blanket-run-imoj3q.amplify.app/ already runs against the deployed production AWS backend. If you want to run the backend and frontend locally against the existing `BlanketRunTable` in `ap-south-1`, authenticate your local AWS CLI/SSO session first (never store AWS access keys in env files) and create untracked local override files using the existing supported variables:
+
+**`backend/.env.local`**:
+```dotenv
+APP_MODE=production
+NODE_ENV=production
+DB_ADAPTER=aws
+AWS_REGION=ap-south-1
+DYNAMODB_TABLE=BlanketRunTable
+JWT_SECRET_SSM_PARAM=/blanket-run/prod/jwt-secret
+CORS_ORIGIN=http://localhost:5173
+PORT=4000
+```
+
+**`frontend/.env.local`**:
+```dotenv
+VITE_APP_MODE=production
+VITE_API_BASE_URL=http://localhost:4000/api/v1
+```
+
+Then start both services:
 ```bash
 npm run dev:production
 ```
@@ -264,19 +303,19 @@ Blanket Run strictly separates **Demo Mode** and **Production Mode** in `backend
 | `AWS_REGION` | AWS region for DynamoDB and SSM clients (auto-set in Lambda) | `ap-south-1` |
 | `DYNAMODB_TABLE` | Target DynamoDB single-table name | `BlanketRunTable` |
 | `JWT_SECRET_SSM_PARAM` | SSM `SecureString` parameter name for JWT signing key | `/blanket-run/prod/jwt-secret` |
-| `CORS_ORIGIN` | Allowed frontend origin for API responses | `http://localhost:5173` locally / Amplify URL in prod |
+| `CORS_ORIGIN` | Allowed frontend origin for API responses | `https://blanket-run-imoj3q.amplify.app` in prod / `http://localhost:5173` locally |
 | `PORT` | Local Express-free HTTP server port (`src/localServer.js`) | `4000` |
 | `RATE_LIMIT_MAX` | Per-IP, per-process sliding-window limit per minute (warm Lambda container / local server) | Defaults to `180` if unset; `120` in `.env.example` & `template.yaml` |
 
 ### Frontend Environment Variables
-| Variable | Purpose | Example |
+| Variable | Purpose | Value |
 |---|---|---|
 | `VITE_APP_MODE` | Frontend mode hint (also enforced from `/api/v1/platform/status`) | `production` (or `demo`) |
-| `VITE_API_BASE_URL` | Base URL for REST API v1 requests | `http://localhost:4000/api/v1` locally / API Gateway URL in prod |
+| `VITE_API_BASE_URL` | Base URL for REST API v1 requests | `https://8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com/prod/api/v1` in prod / `http://localhost:4000/api/v1` locally |
 
 ### Local Env Loading & Security Notes
 - `backend/src/config/env.js` automatically loads `backend/.env.local` then `backend/.env` without overwriting existing shell variables, skips local overrides when `APP_MODE=demo`, and is disabled inside AWS Lambda and `node --test` runs.
-- `.gitignore` excludes `.env`, `.env.local`, `backend/.env`, `backend/.env.local`, `frontend/.env`, `frontend/.env.local`, `backend/data/`, and `.aws-sam/`.
+- `.gitignore` excludes environment files and overrides (`.env`, `.env.local`, `.env.*`, `frontend/.env`, `frontend/.env.local`, `backend/.env`, `backend/.env.local` while preserving `!.env.example`), key/certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.crt`), `node_modules/` (including `frontend/node_modules/` and `backend/node_modules/`), build outputs (`frontend/dist/`, `backend/dist/`), local data/logs (`backend/data/`, `*.log`, `npm-debug.log*`), and `.aws-sam/`.
 - **Never** store AWS access keys, secret access keys, session tokens, or real JWT secret values in `.env*` files or Git. Authenticate locally via standard AWS CLI / SSO sessions, and use Lambda's IAM execution role in AWS.
 
 ---
@@ -287,9 +326,9 @@ Blanket Run uses a **Single-Table Amazon DynamoDB design** (`BlanketRunTable` in
 
 | Key / Index | Key Schema | Access Patterns |
 |---|---|---|
-| **Base Table** | `PK` (S), `SK` (S) | Point lookups and ACID `TransactWriteItems` locks across `USER#`, `EMAIL#`, `CP#`, `SHELTER#`, `DONATION#`, `BUNDLE#`, `REQ#`, `CLAIM#`, `DELIVERY#`, `MOVEMENT#`, `NOTIF#`, `AUDIT#`, `IDEMP#`, `ORG_CHANGE#`, `SYSTEM#` |
+| **Base Table** | `PK` (S), `SK` (S) | Point lookups and atomic conditional `TransactWriteItems` operations across `USER#`, `EMAIL#`, `CP#`, `SHELTER#`, `DONATION#`, `BUNDLE#`, `REQ#`, `CLAIM#`, `DELIVERY#`, `MOVEMENT#`, `NOTIF#`, `AUDIT#`, `IDEMP#`, `ORG_CHANGE#`, `CONFIG#`, `SYSTEM#` |
 | **GSI1** | `GSI1PK` (S), `GSI1SK` (S) | Entity listings (`ENTITY#*`), bundle status/category (`BUNDLE_STATUS#*`), requirement status/priority/due (`REQ_STATUS#*`), user notifications (`NOTIF_USER#*`) |
-| **GSI2** | `GSI2PK` (S), `GSI2SK` (S) | Scoped lookups by manager (`MANAGER#*`), collection point (`CP#*`), shelter (`SHELTER#*`), volunteer (`VOLUNTEER#*`), and audit actor (`ACTOR#*`) |
+| **GSI2** | `GSI2PK` (S), `GSI2SK` (S) | Scoped lookups by manager (`MANAGER#*`), collection point (`CP#*`), shelter (`SHELTER#*`), organization (`ORG#*` for `ORG_CHANGE` requests), volunteer (`VOLUNTEER#*`), and audit actor (`ACTOR#*`) |
 | **GSI3** | `GSI3PK` (S), `GSI3SK` (S) | All bundles/requirements listings, claims by requirement (`REQ#*`), and deliveries by volunteer (`VOLUNTEER#*`) |
 
 ### Production Data Preservation Rules
@@ -305,13 +344,16 @@ See [docs/database-design.md](docs/database-design.md) for the complete schema r
 
 Verified security controls implemented across backend and infrastructure:
 - **Password Hashing**: `crypto.scryptSync` with a 16-byte random salt per password and `crypto.timingSafeEqual` verification (`backend/src/utils/crypto.js`), enforcing length, character variety, and whitespace checks (`backend/src/schemas/validators.js`).
-- **JWT Authentication & Secret Isolation**: HS256 JWTs signed via Node `crypto`; production retrieves the signing secret at runtime from AWS SSM Parameter Store (`SecureString`) via `ssm:GetParameter` (`JWT_SECRET_SSM_PARAM`) and caches it in memory without logging.
-- **Strict Role-Based Access Control (RBAC)**: Protected routes enforce allowed roles via `requireRole()`, and admins cannot arbitrarily overwrite other users' passwords through user management.
-- **Approval & Deactivation Guards**: All authenticated endpoints validate session `tokenVersion` and current user existence/status in the database (blocking `Suspended` accounts), while operational endpoints additionally block `Pending` or `Rejected` users and `Pending` or `Deactivated` organizations—leaving only account/profile status, password management, and notifications accessible to restricted users.
-- **Cross-Organization Ownership Validation**: Collection point and shelter managers cannot spoof `collectionPointId` or `shelterId` query/body parameters to read or mutate another organization's inventory, donations, requirements, claims, or deliveries.
-- **Atomic Conditional Transactions**: `TransactWriteItems` + `ConditionExpression` prevents double claims, negative stock, invalid bundle quantity edits, or handover bypasses.
-- **Input Validation & Sanitization**: Zod request schemas combined with control-character/angle-bracket text sanitization (`sanitizeText`) and parameterized error handling that withholds internal stack traces or secrets.
-- **Audit Logging & Rate Limiting**: Core operational mutations append `AuditLog` items, and `apiHandler.js` enforces an in-memory per-IP, per-process sliding-window rate limit (`RATE_LIMIT_MAX`, defaulting to `180` req/min when unset or `120` req/min in `template.yaml` / `.env.example`) alongside API Gateway HTTP API route throttling.
+- **JWT & Secret Management**: HS256 JWTs signed via Node `crypto`; production fetches the signing secret at runtime from AWS SSM Parameter Store (`SecureString`) via scoped `ssm:GetParameter` (`JWT_SECRET_SSM_PARAM`) and caches it in memory without logging.
+- **IAM Least Privilege**: The Lambda execution policy in `infrastructure/template.yaml` scopes DynamoDB actions strictly to `BlanketRunTable` and `/index/*` and scopes SSM reads strictly to `JWT_SECRET_SSM_PARAM`.
+- **Authentication, RBAC & Status Enforcement**:
+  - Protected routes re-fetch user records to verify `tokenVersion` (invalidating older tokens after password rotation) and reject `Suspended` accounts.
+  - `requireRole()` enforces endpoint roles, and admins cannot overwrite other users' passwords via user management.
+  - `Pending`/`Rejected` volunteers retain permitted read-only access (such as browsing opportunities and viewing dashboard status) while volunteer claim, pickup, and delivery mutations require `Active` status; Collection Point and Shelter Managers require both an `Active` user account and an `Approved` organization for operational routes.
+- **Cross-Organization Ownership Validation**: Collection point and shelter managers cannot spoof `collectionPointId` or `shelterId` query/body parameters to access or modify another organization's records.
+- **Atomic Conditional Transactions**: `TransactWriteItems` with `ConditionExpression` prevents concurrent double claims, negative stock, and handover bypasses.
+- **Input Validation & Sanitization**: Zod schemas with `sanitizeText` control-character/angle-bracket sanitization and parameterized error responses that withhold stack traces and secrets.
+- **Audit Logging & Rate Limiting**: Core operational mutations append `AuditLog` entries, and `apiHandler.js` enforces an in-memory per-IP, per-process sliding-window rate limit (`RATE_LIMIT_MAX`, defaulting to `180` req/min when unset or `120` req/min in `template.yaml` / `.env.example`) alongside API Gateway HTTP API throttling (`25` req/s rate, `50` burst).
 
 ---
 
@@ -332,47 +374,65 @@ See [docs/testing.md](docs/testing.md) for detailed test suite scenarios.
 
 ## L. Deployment
 
-> **Important**: Public AWS deployment (Lambda, API Gateway HTTP API, and Amplify Hosting) has **not** been executed yet. The existing DynamoDB table `BlanketRunTable` and SSM parameter `/blanket-run/prod/jwt-secret` in `ap-south-1` must be **reused and preserved**, never recreated or seeded.
+### Deployed AWS Resources (`ap-south-1`)
+- **Live Frontend**: https://blanket-run-imoj3q.amplify.app/ (AWS Amplify Hosting)
+- **API Gateway HTTP API**: `https://8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com`
+- **API Base URL**: `https://8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com/prod/api/v1`
+- **CloudFormation Stack**: `blanket-run-prod`
+- **Lambda Function**: `blanket-run-api-prod` (`nodejs24.x`, ARM64)
+- **CloudWatch Log Group**: `/aws/lambda/blanket-run-api-prod` (`7`-day retention)
+- **DynamoDB Table Reused**: `BlanketRunTable` (`GSI1`, `GSI2`, `GSI3`)
+- **SSM Parameter (`SecureString`)**: `/blanket-run/prod/jwt-secret`
 
-Intended deployment sequence when ready to publish:
+### Reproducible Deployment Instructions
 
-1. **Verify Existing Prerequisites in `ap-south-1`**:
-   - Confirm `BlanketRunTable` (with `GSI1`, `GSI2`, `GSI3`) and SSM `SecureString` `/blanket-run/prod/jwt-secret` exist in `ap-south-1`.
-2. **Build and Deploy Serverless Backend (AWS SAM)**:
+1. **Prerequisites (`ap-south-1`)**:
+   - Ensure `BlanketRunTable` (`GSI1`, `GSI2`, `GSI3`) and SSM `SecureString` `/blanket-run/prod/jwt-secret` exist in `ap-south-1`. `infrastructure/template.yaml` omits `AWS::DynamoDB::Table` and binds `DynamoTableName=BlanketRunTable` so existing production data is never recreated or overwritten.
+   - Never commit or store the SSM secret value in Git, CloudFormation, or `.env*` files.
+
+2. **Validate, Build, and Deploy Backend via AWS SAM**:
    ```bash
+   sam validate --template-file infrastructure/template.yaml --lint
    sam build --template-file infrastructure/template.yaml
-   sam deploy --guided --region ap-south-1 --parameter-overrides EnvironmentName=prod DynamoTableName=BlanketRunTable FrontendOrigin=https://<your-amplify-domain> JwtSecretSsmParam=/blanket-run/prod/jwt-secret
+   sam deploy \
+     --stack-name blanket-run-prod \
+     --region ap-south-1 \
+     --resolve-s3 \
+     --capabilities CAPABILITY_IAM \
+     --parameter-overrides \
+       EnvironmentName=prod \
+       DynamoTableName=BlanketRunTable \
+       FrontendOrigin=https://blanket-run-imoj3q.amplify.app \
+       JwtSecretSsmParam=/blanket-run/prod/jwt-secret
    ```
-   - `infrastructure/template.yaml` creates `BlanketRunHttpApi` (with `ThrottlingRateLimit: 25`, `ThrottlingBurstLimit: 50`), `ApiLogGroup` (`RetentionInDays: 7`), and `BlanketRunApiFunction` (`nodejs24.x`, `arm64`, least-privilege DynamoDB + SSM role), and binds `DYNAMODB_TABLE` to the existing `BlanketRunTable`.
-   - Record the stack's `ApiBaseUrl` output (`https://<api-id>.execute-api.ap-south-1.amazonaws.com/prod/api/v1`).
-3. **Configure AWS Amplify Hosting (`amplify.yml`)**:
-   - Connect the repository's production branch in AWS Amplify Hosting (`appRoot: frontend`).
-   - Set Amplify environment variables:
-     - `VITE_APP_MODE=production`
-     - `VITE_API_BASE_URL=<ApiBaseUrl from SAM output>`
-   - Configure an Amplify SPA rewrite rule (`/<*>` -> `/index.html`, `200 (Rewrite)`) so React Router routes such as `/login`, `/explore`, and `/dashboard/admin` resolve cleanly on direct refresh.
-   - Update `FrontendOrigin` in the SAM stack to the live `https://...amplifyapp.com` URL so API Gateway and Lambda CORS headers allow requests strictly from the hosted frontend.
+   > Including `--resolve-s3` ensures deployment succeeds from a fresh clone without relying on a local untracked `samconfig.toml`.
 
-See [docs/deployment.md](docs/deployment.md) and [infrastructure/README.md](infrastructure/README.md) for cost-control notes and detailed operational guidance.
+3. **Configure Frontend Hosting (`AWS Amplify Hosting` + [`amplify.yml`](amplify.yml))**:
+   - Repository: `Nandini51203/Blanket-Run` (`appRoot: frontend`, artifact directory `dist`).
+   - Amplify environment variables:
+     - `VITE_APP_MODE=production`
+     - `VITE_API_BASE_URL=https://8l2fxjbgdl.execute-api.ap-south-1.amazonaws.com/prod/api/v1`
+   - Exact CORS origin (`FrontendOrigin`): `https://blanket-run-imoj3q.amplify.app`.
+   - SPA rewrite rule in Amplify Console: `/<*>` -> `/index.html` (`200 (Rewrite)`) so React Router paths resolve cleanly on direct navigation.
+
+4. **New AWS Environment Notes** *(only if provisioning a brand-new environment rather than redeploying the existing one)*:
+   - **`FrontendOrigin` ordering**: Set `FrontendOrigin` to the actual Amplify Hosting domain; for a brand-new environment, provision the Amplify app first (or deploy SAM and then update `FrontendOrigin` once Amplify generates its URL).
+   - **First-admin bootstrap**: On a brand-new **empty** production DynamoDB table only, create the initial administrator once using `npm --prefix backend run bootstrap-admin` (do not run against an already-populated production table).
+
+See [docs/deployment.md](docs/deployment.md) and [infrastructure/README.md](infrastructure/README.md) for cost-control notes and detailed operational guidance. No secrets or production login credentials are published in this repository.
 
 ---
 
 ## M. Project Status and Future Improvements
 
 ### Completed
-- End-to-end React + Vite + Tailwind CSS role workspaces for Administrator, Collection Point Manager, Shelter Manager, and Volunteer.
-- Serverless-ready Node.js REST API (`backend/src/handlers/apiHandler.js`) with local HTTP server wrapper (`backend/src/localServer.js`).
-- Single-table Amazon DynamoDB integration (`BlanketRunTable` in `ap-south-1`) and local ACID fallback (`APP_MODE=demo`).
-- SSM Parameter Store JWT secret loading (`JWT_SECRET_SSM_PARAM`).
-- Atomic bundle claiming, handover-gated pickups, inventory reconciliation, role/approval/deactivation enforcement, organization detail-change reviews, operating/availability schedules, admin reports with CSV export, and 16 backend test suites.
-- SAM template (`infrastructure/template.yaml`) updated to reuse the existing `BlanketRunTable` without attempting table creation.
-
-### Pending Public Deployment
-- Deploying the SAM stack (API Gateway HTTP API + Lambda + CloudWatch Logs) to AWS.
-- Hosting the frontend on AWS Amplify Hosting with live `VITE_API_BASE_URL` and CORS `FrontendOrigin`.
-- Adding live application screenshots to `README.md` / `docs/`.
+- **Public Frontend & Backend Deployed**: React + Vite + Tailwind CSS SPA live on AWS Amplify Hosting (https://blanket-run-imoj3q.amplify.app/), connected to Amazon API Gateway HTTP API and AWS Lambda (`blanket-run-api-prod`, stack `blanket-run-prod`) in `ap-south-1`.
+- **Existing DynamoDB & SSM Integration**: Existing single-table `BlanketRunTable` (`GSI1`–`GSI3`) reused safely without recreation, and JWT signing secret loaded from SSM Parameter Store (`SecureString`).
+- **Verification Completed**: Live `/api/v1/health` verified (`status: healthy`, `appMode: production`, `isDemoMode: false`, `database.healthy: true`, `database.adapter: aws`), public Admin login and role-based login checks completed, plus comprehensive local Production Mode end-to-end testing and 16 backend test suites (`LocalDynamoDocumentClient`).
+- **Core Platform Workflows**: Role workspaces for Administrator, Collection Point Manager, Shelter Manager, and Volunteer; atomic bundle claiming; handover-gated pickups; inventory reconciliation; approval/deactivation enforcement; organization detail-change reviews; operating/availability schedules; and admin reports with CSV export.
 
 ### Future Improvements
+- **Full Public End-to-End Test Pass**: Run complete multi-role delivery lifecycle walkthroughs against the live Amplify + API Gateway deployment and add application screenshots to `docs/` / `README.md`.
 - **Automated Frontend E2E Tests**: Add browser-level Playwright/Vitest UI tests alongside the existing backend test suite.
 - **Explicit Unit Conversion Rules**: Controlled conversions between bulk `packs`/`boxes` and individual `pieces` where hubs unpack bulk shipments.
 - **In-App Email Verification & Alerts**: Email verification for profile email changes and delivery milestone alerts once an email provider is approved.
