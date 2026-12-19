@@ -1,0 +1,8 @@
+data/
+tests/
+.env
+.env.*
+*.log
+node_modules/.cache/
+src/localServer.js
+src/scripts/

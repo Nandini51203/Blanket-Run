@@ -1,0 +1,11 @@
+data/
+tests/
+.env
+.env.*
+*.log
+node_modules/.cache/
+src/localServer.js
+src/scripts/seed.js
+src/scripts/initDynamoTable.js
+src/scripts/verifyAwsDynamo.js
+src/scripts/bootstrapAdmin.js

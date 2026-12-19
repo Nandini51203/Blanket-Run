@@ -1,0 +1,116 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Blanket Run (CodeOrbit - AWS Winter Hacks 2026)
+  Free-tier-conscious serverless backend: API Gateway HTTP API + AWS Lambda + Single-Table DynamoDB.
+  Do not deploy without reviewing AWS Free Tier eligibility and billing alerts.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  DynamoTableName:
+    Type: String
+    Default: BlanketRunTable
+    Description: Canonical single-table DynamoDB name (shared across templates and IAM policy)
+  FrontendOrigin:
+    Type: String
+    Description: Explicit Amplify Hosting origin (e.g. https://main.<app-id>.amplifyapp.com) for strict CORS
+  JwtSecretSsmParam:
+    Type: String
+    Default: /blanket-run/prod/jwt-secret
+    Description: >
+      SSM Parameter Store SecureString parameter name storing the >= 32-char JWT signing secret.
+      Create this parameter manually in AWS SSM before deploying; never store secrets in CFN/Git.
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 10
+    MemorySize: 256
+    Architectures:
+      - arm64
+
+Resources:
+  BlanketRunHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref EnvironmentName
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendOrigin
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - Idempotency-Key
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - PUT
+          - DELETE
+          - OPTIONS
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/blanket-run-api-${EnvironmentName}
+      RetentionInDays: 7
+
+  BlanketRunApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub blanket-run-api-${EnvironmentName}
+      CodeUri: ../backend/
+      Handler: src/handlers/apiHandler.handler
+      Description: Unified REST API handler for Blanket Run (uses Lambda execution role IAM permissions)
+      Environment:
+        Variables:
+          NODE_ENV: production
+          APP_MODE: production
+          DB_ADAPTER: aws
+          DYNAMODB_TABLE: !Ref DynamoTableName
+          CORS_ORIGIN: !Ref FrontendOrigin
+          JWT_SECRET_SSM_PARAM: !Ref JwtSecretSsmParam
+          RATE_LIMIT_MAX: '120'
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DynamoSingleTableLeastPrivilege
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:ConditionCheckItem
+                - dynamodb:DescribeTable
+              Resource:
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableName}
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoTableName}/index/*
+            - Sid: ReadJwtSecretFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${JwtSecretSsmParam}
+      Events:
+        CatchAllApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /api/v1/{proxy+}
+            Method: ANY
+
+Outputs:
+  ApiBaseUrl:
+    Description: API Gateway HTTP API endpoint URL
+    Value: !Sub https://${BlanketRunHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}/api/v1
+  DynamoTableName:
+    Description: DynamoDB table name
+    Value: !Ref DynamoTableName
