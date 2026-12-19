@@ -3,13 +3,12 @@
 **Every Blanket Counts. Every Delivery Matters.**
 
 [![Event](https://img.shields.io/badge/AWS%20Winter%20Hacks-2026-FF9900?style=flat-square&logo=amazonaws&logoColor=white)](#)
-[![Team](https://img.shields.io/badge/Team-CodeOrbit-1E3A5F?style=flat-square)](#)
 [![Frontend](https://img.shields.io/badge/Frontend-React%2018%20%7C%20Vite%20%7C%20Tailwind%20CSS-38BDF8?style=flat-square&logo=react&logoColor=white)](#e-technology-stack)
 [![Backend](https://img.shields.io/badge/Backend-Node.js%20%7C%20AWS%20Lambda%20%7C%20API%20Gateway-3C873A?style=flat-square&logo=nodedotjs&logoColor=white)](#e-technology-stack)
 [![Database](https://img.shields.io/badge/Database-Amazon%20DynamoDB%20(Single--Table)-4053D6?style=flat-square&logo=amazondynamodb&logoColor=white)](#i-database-and-data-safety)
 [![Deployment Status](https://img.shields.io/badge/Public%20Deployment-Pending%20(DynamoDB%20Active)-F59E0B?style=flat-square)](#f-aws-architecture)
 
-A full-stack winter-relief coordination platform built by **Team CodeOrbit** for **AWS Winter Hacks 2026**, connecting donors, collection points, shelters, volunteers, and administrators with **atomic inventory locking and concurrent claim protection**.
+A full-stack winter-relief coordination platform developed for **AWS Winter Hacks 2026** as a solo project, connecting donors, collection points, shelters, volunteers, and administrators with **atomic inventory locking and concurrent claim protection**.
 
 ---
 
@@ -111,11 +110,11 @@ Items are tracked across every handoff rather than relying on manual spreadsheet
 
 ### 4. Strict Role, Approval & Deactivation Enforcement
 - Self-registered **Volunteers**, **Collection Point Managers**, and **Shelter Managers** all start as `Pending` until explicitly approved by an Administrator.
-- Every operational read and write route revalidates user status (`Active`) and organization `approvalStatus` (`Approved`) from the database—so suspended users or deactivated hubs/shelters cannot use cached JWTs to read or mutate operational data.
+- Authenticated routes re-fetch the caller's user record from the database to enforce `tokenVersion` and block `Suspended` accounts, while operational endpoints (dashboards, donations, inventory, bundles, requirements, claims, pickups, deliveries, and activity logs) additionally enforce `Active` user status and `Approved` organization status—preventing stale JWTs from reading or mutating operational data after suspension or deactivation, while still letting pending/deactivated accounts inspect their status, notifications, and profile.
 - Reassigning a collection point or shelter immediately revokes the prior manager's access to that organization.
 
-### 5. Immutable Audit & Movement Trail
-Every donation, bundle creation/cancellation, claim, handover, pickup, delivery, requirement change, user status update, and discrepancy resolution appends `InventoryMovement` and `AuditLog` items in the same transaction or service workflow.
+### 5. Auditable Activity and Inventory Movement Trail
+Core operational workflows—donations, bundle creation/unpacking, claims, cancellations, handovers, pickups, deliveries, requirement edits/cancellations, organization/user governance, profile/password updates, and discrepancy resolutions—record `AuditLog` entries (and `InventoryMovement` items for stock transitions) alongside the corresponding database updates.
 
 ---
 
@@ -137,7 +136,7 @@ Every donation, bundle creation/cancellation, claim, handover, pickup, delivery,
 | Layer | Technologies Verified in Codebase |
 |---|---|
 | **Frontend** | React 18 (`^18.3.1`), Vite, Tailwind CSS (`^3.4.16`), PostCSS, Autoprefixer, React Router (`^6.28.0`), Axios (`^1.7.9`), Lucide React (`^0.468.0`) |
-| **Backend Runtime & API** | Node.js (20+ local / `nodejs24.x` `arm64` in Lambda), API Gateway HTTP API v2 event adapter (`backend/src/handlers/apiHandler.js`), Zod (`^3.23.8`) |
+| **Backend Runtime & API** | Node.js (20.11+ local / `nodejs24.x` `arm64` in Lambda), API Gateway HTTP API v2 event adapter (`backend/src/handlers/apiHandler.js`), Zod (`^3.23.8`) |
 | **AWS SDK** | AWS SDK for JavaScript v3 (`@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`, `@aws-sdk/client-ssm`) |
 | **Database** | Amazon DynamoDB (Single-Table Design with `GSI1`, `GSI2`, `GSI3`) + local ACID DynamoDB-compatible adapter (`LocalDynamoDocumentClient`) for `APP_MODE=demo` |
 | **Security & Auth** | Node `crypto.scryptSync` password hashing, `crypto` HS256 JWT, AWS SSM Parameter Store (`SecureString`) secret resolution |
@@ -170,7 +169,7 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and reque
 ## G. Getting Started
 
 ### Prerequisites
-- **Node.js 20+** and **npm** (Lambda runtime targets `nodejs24.x`)
+- **Node.js 20.11+** (developed/tested on Node.js 24; Lambda targets `nodejs24.x`) and **npm**
 - **AWS CLI / valid local AWS session** *(only required for Production Mode against `BlanketRunTable`)*
 - **AWS SAM CLI** *(only required for validating and building `infrastructure/template.yaml`)*
 
@@ -202,11 +201,13 @@ npm run dev:backend:demo
 npm run dev:frontend:demo
 ```
 
-> **Demo Mode Accounts** (`APP_MODE=demo` only, password `DemoPass123!`):
+> **Demo Mode Accounts** (**Isolated Demo Mode only** — `APP_MODE=demo`, `DB_ADAPTER=local`; password `DemoPass123!`):
 > - **Administrator**: `admin@blanketrun.demo`
 > - **Collection Point Managers**: `hub@blanketrun.demo`, `westsidehub@blanketrun.demo`
 > - **Shelter Managers**: `shelter@blanketrun.demo`, `lakeview@blanketrun.demo`
 > - **Volunteers**: `volunteer1@blanketrun.demo`, `volunteer2@blanketrun.demo`
+>
+> These sample accounts work **only** in isolated Demo Mode (`POST /api/v1/auth/demo-login` and `seed.js` are blocked in Production Mode) and **must never** be created or used in Production Mode.
 
 ### 4. Run Locally in Production Mode (Connects to Existing AWS DynamoDB)
 Ensure you have an active AWS session for `ap-south-1` with permissions to access `BlanketRunTable` and `/blanket-run/prod/jwt-secret`, and configure `backend/.env.local` and `frontend/.env.local` (see [H. Environment Configuration](#h-environment-configuration)). Then start both services:
@@ -265,7 +266,7 @@ Blanket Run strictly separates **Demo Mode** and **Production Mode** in `backend
 | `JWT_SECRET_SSM_PARAM` | SSM `SecureString` parameter name for JWT signing key | `/blanket-run/prod/jwt-secret` |
 | `CORS_ORIGIN` | Allowed frontend origin for API responses | `http://localhost:5173` locally / Amplify URL in prod |
 | `PORT` | Local Express-free HTTP server port (`src/localServer.js`) | `4000` |
-| `RATE_LIMIT_MAX` | Per-IP rate limit per minute inside handler | `120` (default `180` if unset) |
+| `RATE_LIMIT_MAX` | Per-IP, per-process sliding-window limit per minute (warm Lambda container / local server) | Defaults to `180` if unset; `120` in `.env.example` & `template.yaml` |
 
 ### Frontend Environment Variables
 | Variable | Purpose | Example |
@@ -282,7 +283,7 @@ Blanket Run strictly separates **Demo Mode** and **Production Mode** in `backend
 
 ## I. Database and Data Safety
 
-Blanket Run uses a **Single-Table Amazon DynamoDB design** (`BlanketRunTable` in `ap-south-1`, `PROVISIONED` 5 RCU / 5 WCU on the base table and each GSI = 20 RCU / 20 WCU total, TTL enabled on `ttl`, PITR disabled). All reads use bounded `Query` or `GetItem` lookups—**never full-table `Scan` operations**.
+Blanket Run uses a **Single-Table Amazon DynamoDB design** (`BlanketRunTable` in `ap-south-1`). Normal reads use bounded `Query` or `GetItem` lookups via the primary key and three Global Secondary Indexes—**never full-table `Scan` operations**.
 
 | Key / Index | Key Schema | Access Patterns |
 |---|---|---|
@@ -305,12 +306,12 @@ See [docs/database-design.md](docs/database-design.md) for the complete schema r
 Verified security controls implemented across backend and infrastructure:
 - **Password Hashing**: `crypto.scryptSync` with a 16-byte random salt per password and `crypto.timingSafeEqual` verification (`backend/src/utils/crypto.js`), enforcing length, character variety, and whitespace checks (`backend/src/schemas/validators.js`).
 - **JWT Authentication & Secret Isolation**: HS256 JWTs signed via Node `crypto`; production retrieves the signing secret at runtime from AWS SSM Parameter Store (`SecureString`) via `ssm:GetParameter` (`JWT_SECRET_SSM_PARAM`) and caches it in memory without logging.
-- **Strict Role-Based Access Control (RBAC)**: Every protected route enforces allowed roles, and admins cannot arbitrarily overwrite other users' passwords.
-- **Approval & Deactivation Guards**: Pending, rejected, or suspended users and pending/deactivated organizations are blocked server-side across operational read and write APIs, preventing stale JWT sessions from acting after suspension or deactivation.
+- **Strict Role-Based Access Control (RBAC)**: Protected routes enforce allowed roles via `requireRole()`, and admins cannot arbitrarily overwrite other users' passwords through user management.
+- **Approval & Deactivation Guards**: All authenticated endpoints validate session `tokenVersion` and current user existence/status in the database (blocking `Suspended` accounts), while operational endpoints additionally block `Pending` or `Rejected` users and `Pending` or `Deactivated` organizations—leaving only account/profile status, password management, and notifications accessible to restricted users.
 - **Cross-Organization Ownership Validation**: Collection point and shelter managers cannot spoof `collectionPointId` or `shelterId` query/body parameters to read or mutate another organization's inventory, donations, requirements, claims, or deliveries.
 - **Atomic Conditional Transactions**: `TransactWriteItems` + `ConditionExpression` prevents double claims, negative stock, invalid bundle quantity edits, or handover bypasses.
 - **Input Validation & Sanitization**: Zod request schemas combined with control-character/angle-bracket text sanitization (`sanitizeText`) and parameterized error handling that withholds internal stack traces or secrets.
-- **Audit Logging & Rate Limiting**: All state-changing actions append structured `AuditLog` entries, and `apiHandler.js` enforces per-IP request rate limiting alongside API Gateway route throttling.
+- **Audit Logging & Rate Limiting**: Core operational mutations append `AuditLog` items, and `apiHandler.js` enforces an in-memory per-IP, per-process sliding-window rate limit (`RATE_LIMIT_MAX`, defaulting to `180` req/min when unset or `120` req/min in `template.yaml` / `.env.example`) alongside API Gateway HTTP API route throttling.
 
 ---
 
@@ -381,6 +382,6 @@ See [docs/deployment.md](docs/deployment.md) and [infrastructure/README.md](infr
 
 ## N. Credits and Acknowledgements
 
-- **Built by**: **Team CodeOrbit** for **AWS Winter Hacks 2026**
+- **Developed by**: Solo developer for **AWS Winter Hacks 2026**
 - **Additional Documentation**: [Architecture](docs/architecture.md) · [Database Design](docs/database-design.md) · [API Reference](docs/api-documentation.md) · [Testing Guide](docs/testing.md) · [Deployment Guide](docs/deployment.md)
 - **AI-Assisted Development Disclosure**: Parts of code scaffolding, security/concurrency auditing, debugging, and documentation drafting were assisted using **ChatGPT**, **Claude**, and **Google Antigravity**. All application design decisions, code changes, testing, and validation checks were reviewed and verified by the developer.
