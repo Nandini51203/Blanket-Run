@@ -384,4 +384,4 @@ See [docs/deployment.md](docs/deployment.md) and [infrastructure/README.md](infr
 
 - **Developed by**: Solo developer for **AWS Winter Hacks 2026**
 - **Additional Documentation**: [Architecture](docs/architecture.md) · [Database Design](docs/database-design.md) · [API Reference](docs/api-documentation.md) · [Testing Guide](docs/testing.md) · [Deployment Guide](docs/deployment.md)
-- **AI-Assisted Development Disclosure**: Parts of code scaffolding, security/concurrency auditing, debugging, and documentation drafting were assisted using **ChatGPT**, **Claude**, and **Google Antigravity**. All application design decisions, code changes, testing, and validation checks were reviewed and verified by the developer.
+- **AI-Assisted Development Disclosure**: Parts of code scaffolding, security/concurrency auditing, debugging, and documentation drafting were assisted using **ChatGPT** and **Google Antigravity**. All application design decisions, code changes, testing, and validation checks were reviewed and verified by the developer.
